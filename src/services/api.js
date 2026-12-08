@@ -22,6 +22,58 @@ function getApiBaseUrl() {
 
 const API_BASE = getApiBaseUrl();
 
+/**
+ * Resolves a backend-relative URL (e.g. /api/tools/download/...) against VITE_API_URL
+ * so downloads work properly on cross-origin Vercel -> Render deployments.
+ */
+export function resolveApiUrl(pathOrUrl) {
+  if (!pathOrUrl) return pathOrUrl;
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  if (/^https?:\/\//i.test(API_BASE)) {
+    try {
+      const origin = new URL(API_BASE).origin;
+      return `${origin}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+    } catch (_) {}
+  }
+  return pathOrUrl;
+}
+
+function normalizeDownloadUrls(data) {
+  if (!data || typeof data !== 'object') return data;
+  if (data.download?.downloadUrl) {
+    data.download.downloadUrl = resolveApiUrl(data.download.downloadUrl);
+  }
+  if (data.downloadUrl) {
+    data.downloadUrl = resolveApiUrl(data.downloadUrl);
+  }
+  if (data.zipDownload?.downloadUrl) {
+    data.zipDownload.downloadUrl = resolveApiUrl(data.zipDownload.downloadUrl);
+  }
+  if (data.singleDownload?.downloadUrl) {
+    data.singleDownload.downloadUrl = resolveApiUrl(data.singleDownload.downloadUrl);
+  }
+  if (data.singlePhoto?.downloadUrl) {
+    data.singlePhoto.downloadUrl = resolveApiUrl(data.singlePhoto.downloadUrl);
+  }
+  if (data.a4SheetJpg?.downloadUrl) {
+    data.a4SheetJpg.downloadUrl = resolveApiUrl(data.a4SheetJpg.downloadUrl);
+  }
+  if (data.a4SheetPdf?.downloadUrl) {
+    data.a4SheetPdf.downloadUrl = resolveApiUrl(data.a4SheetPdf.downloadUrl);
+  }
+  if (Array.isArray(data.results)) {
+    data.results = data.results.map((r) =>
+      r?.downloadUrl ? { ...r, downloadUrl: resolveApiUrl(r.downloadUrl) } : r
+    );
+  }
+  if (Array.isArray(data.files)) {
+    data.files = data.files.map((f) =>
+      f?.downloadUrl ? { ...f, downloadUrl: resolveApiUrl(f.downloadUrl) } : f
+    );
+  }
+  return data;
+}
+
 const apiClient = axios.create({
   baseURL: API_BASE,
   headers: {
@@ -159,7 +211,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -179,7 +231,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -195,7 +247,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -210,7 +262,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -226,7 +278,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -241,7 +293,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -258,7 +310,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -277,7 +329,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   // ==========================================
@@ -301,7 +353,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -324,7 +376,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -340,7 +392,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**
@@ -366,7 +418,7 @@ export const api = {
       onUploadProgress,
       signal: cancelSignal
     });
-    return res.data;
+    return normalizeDownloadUrls(res.data);
   },
 
   /**

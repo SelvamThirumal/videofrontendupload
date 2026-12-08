@@ -179,3 +179,4 @@ export function queryTemplates({ category = 'all', search = '', page = 1, pageSi
     totalPages
   };
 }
+
