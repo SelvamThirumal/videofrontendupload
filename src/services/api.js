@@ -81,38 +81,190 @@ const apiClient = axios.create({
   }
 });
 
+const SUB_BATCH_MAX_BYTES = 20 * 1024 * 1024; // 20 MB per multi-file request
+const SUB_BATCH_MAX_FILES = 5;
+const CHUNK_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB per chunk for large files
+
+function generateBatchId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `batch_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function wakeBackend(cancelSignal) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (cancelSignal?.aborted) return;
+    try {
+      await apiClient.get('/health', { timeout: 30000, signal: cancelSignal });
+      return;
+    } catch (err) {
+      if (cancelSignal?.aborted || err.name === 'CanceledError') throw err;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  }
+}
+
+async function postWithRetry(fn, cancelSignal, maxRetries = 2) {
+  let lastErr;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (cancelSignal?.aborted) throw lastErr || new Error('Upload cancelled');
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const isTransient = !err.response && err.code !== 'ERR_CANCELED' && err.name !== 'CanceledError';
+      if (!isTransient || attempt === maxRetries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 export const api = {
   /**
-   * Uploads multiple video files with folder paths and progress tracking.
+   * Uploads multiple video files with folder paths, automatic Render wake-up,
+   * sub-batching, and chunked streaming for large files to prevent ERR_CONNECTION_RESET.
    */
   async uploadBatch({ files, relativePaths, batchId, onUploadProgress, cancelSignal }) {
-    const formData = new FormData();
-    if (batchId) {
-      formData.append('batchId', batchId);
-    }
+    const activeBatchId = batchId || generateBatchId();
+    const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+    let completedBytes = 0;
+    let lastResponse = null;
 
-    if (relativePaths && Object.keys(relativePaths).length > 0) {
-      formData.append('relativePaths', JSON.stringify(relativePaths));
-    }
+    // Wake backend first (prevents Render cold-start connection reset during big uploads)
+    await wakeBackend(cancelSignal);
 
+    const smallFiles = [];
+    const largeFiles = [];
     for (const file of files) {
-      formData.append('videos', file, file.name);
+      if ((file.size || 0) > SUB_BATCH_MAX_BYTES) {
+        largeFiles.push(file);
+      } else {
+        smallFiles.push(file);
+      }
     }
 
-    const response = await apiClient.post('/batches', formData, {
-      headers: {
-        'Content-Type': 'multipart/form-data'
-      },
-      onUploadProgress: (progressEvent) => {
-        if (onUploadProgress && progressEvent.total) {
-          const percent = Math.round((progressEvent.loaded * 100) / progressEvent.total);
-          onUploadProgress(percent, progressEvent.loaded, progressEvent.total);
-        }
-      },
-      signal: cancelSignal
-    });
+    // 1. Group small/medium files into <=20MB / <=5-file sub-batches
+    const subBatches = [];
+    let currentGroup = [];
+    let currentBytes = 0;
+    for (const file of smallFiles) {
+      const fSize = file.size || 0;
+      if (
+        currentGroup.length > 0 &&
+        (currentGroup.length >= SUB_BATCH_MAX_FILES || currentBytes + fSize > SUB_BATCH_MAX_BYTES)
+      ) {
+        subBatches.push(currentGroup);
+        currentGroup = [];
+        currentBytes = 0;
+      }
+      currentGroup.push(file);
+      currentBytes += fSize;
+    }
+    if (currentGroup.length > 0) {
+      subBatches.push(currentGroup);
+    }
 
-    return response.data;
+    for (const group of subBatches) {
+      const groupBytes = group.reduce((acc, f) => acc + (f.size || 0), 0);
+      const groupRelPaths = {};
+      if (relativePaths) {
+        for (const f of group) {
+          if (relativePaths[f.name]) {
+            groupRelPaths[f.name] = relativePaths[f.name];
+          }
+        }
+      }
+
+      const data = await postWithRetry(async () => {
+        const formData = new FormData();
+        formData.append('batchId', activeBatchId);
+        if (Object.keys(groupRelPaths).length > 0) {
+          formData.append('relativePaths', JSON.stringify(groupRelPaths));
+        }
+        for (const file of group) {
+          formData.append('videos', file, file.name);
+        }
+
+        const response = await apiClient.post('/batches', formData, {
+          headers: {
+            'X-Batch-Id': activeBatchId
+          },
+          onUploadProgress: (progressEvent) => {
+            if (onUploadProgress && totalBytes > 0) {
+              const inFlight = Math.min(groupBytes, progressEvent.loaded || 0);
+              const overallLoaded = Math.min(totalBytes, completedBytes + inFlight);
+              const percent = Math.min(99, Math.round((overallLoaded * 100) / totalBytes));
+              onUploadProgress(percent, overallLoaded, totalBytes);
+            }
+          },
+          signal: cancelSignal
+        });
+        return response.data;
+      }, cancelSignal);
+
+      completedBytes += groupBytes;
+      lastResponse = data;
+    }
+
+    // 2. Upload any large file (>20MB) in 10MB chunks
+    for (let fIdx = 0; fIdx < largeFiles.length; fIdx++) {
+      const file = largeFiles[fIdx];
+      const fileSize = file.size || 0;
+      const totalChunks = Math.max(1, Math.ceil(fileSize / CHUNK_SIZE_BYTES));
+      const fileIdKey = `${Date.now()}_${fIdx}_${Math.random().toString(36).slice(2, 8)}`;
+      const relPath = (relativePaths && relativePaths[file.name]) || file.name;
+
+      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+        const start = chunkIndex * CHUNK_SIZE_BYTES;
+        const end = Math.min(fileSize, start + CHUNK_SIZE_BYTES);
+        const blob = file.slice(start, end);
+        const chunkBytes = end - start;
+
+        const data = await postWithRetry(async () => {
+          const formData = new FormData();
+          formData.append('batchId', activeBatchId);
+          formData.append('originalName', file.name);
+          formData.append('relativePath', relPath);
+          formData.append('fileIdKey', fileIdKey);
+          formData.append('chunkIndex', String(chunkIndex));
+          formData.append('totalChunks', String(totalChunks));
+          formData.append('chunk', blob, `${file.name}.part_${chunkIndex}`);
+
+          const response = await apiClient.post('/batches/chunk', formData, {
+            headers: {
+              'X-Batch-Id': activeBatchId
+            },
+            onUploadProgress: (progressEvent) => {
+              if (onUploadProgress && totalBytes > 0) {
+                const inFlight = Math.min(chunkBytes, progressEvent.loaded || 0);
+                const overallLoaded = Math.min(totalBytes, completedBytes + inFlight);
+                const percent = Math.min(99, Math.round((overallLoaded * 100) / totalBytes));
+                onUploadProgress(percent, overallLoaded, totalBytes);
+              }
+            },
+            signal: cancelSignal
+          });
+          return response.data;
+        }, cancelSignal);
+
+        completedBytes += chunkBytes;
+        if (data?.assembled) {
+          lastResponse = data;
+        }
+      }
+    }
+
+    if (onUploadProgress) {
+      onUploadProgress(100, totalBytes, totalBytes);
+    }
+
+    return lastResponse;
   },
 
   /**
